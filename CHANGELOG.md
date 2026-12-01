@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Phone page: **Follow a route**. Switch to **Route**, add up to 12 stops, plan the road route,
+  choose a speed (1–120 mph, or Walk, Run, Bike and Drive presets), then Start, Pause, Resume or
+  Restore. It uses the computer's route engine and routing service, the same as the desktop
+  app, and shows progress and time left. A route started on either side shows on the other.
+- `scripts/check-phone-route.mjs` drives the phone page's route mode in a browser with a fake
+  phone and router.
+
 ## 0.3.0 (pre-release)
 
 - Phone page: the pairing code box and Pair button stay on screen on narrow phones.
