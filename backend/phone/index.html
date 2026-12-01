@@ -47,6 +47,10 @@
     <div id="sheet" class="sheet">
       <div class="handle" aria-hidden="true"></div>
       <div class="status-row"><span id="pill" class="pill">Connecting…</span><span id="status-text" class="status-text"></span></div>
+      <div class="modes" role="group" aria-label="Mode">
+        <button type="button" data-mode="place" aria-pressed="true">Place</button>
+        <button type="button" data-mode="route" aria-pressed="false">Route</button>
+      </div>
 
       <div id="chosen" class="chosen" hidden>
         <div><strong id="chosen-label">Dropped pin</strong><small id="chosen-coords"></small></div>
@@ -54,8 +58,31 @@
       </div>
       <p id="hint" class="hint">Tap the map, search, or pick a saved place.</p>
 
+      <div id="route-panel" class="route" hidden>
+        <ol id="stops" class="stops" aria-label="Route stops"></ol>
+        <div id="route-tools" class="route-tools">
+          <button id="add-stop" type="button" disabled>+ Add pin as stop</button>
+          <button id="plan" type="button" disabled>Plan route</button>
+          <button id="clear-stops" class="text" type="button" disabled>Clear</button>
+        </div>
+        <div class="speed">
+          <label for="speed">Speed</label>
+          <input id="speed" type="number" min="1" max="120" step="1" inputmode="numeric" aria-label="Route speed in miles per hour" />
+          <span>mph</span>
+          <div class="presets" role="group" aria-label="Speed presets">
+            <button type="button" data-mph="3">Walk</button><button type="button" data-mph="6">Run</button><button type="button" data-mph="12">Bike</button><button type="button" data-mph="45">Drive</button>
+          </div>
+        </div>
+        <div id="route-summary" class="summary" hidden>
+          <div><strong id="route-distance"></strong><span id="route-time"></span></div>
+          <progress id="route-progress" aria-label="Route progress" max="1" value="0"></progress>
+        </div>
+        <p id="route-note" class="hint">Stops are sent from the computer to its routing service when you plan.</p>
+      </div>
+
       <div class="actions">
         <button id="set" class="primary" type="button" disabled>Set location</button>
+        <button id="route-play" class="primary" type="button" disabled hidden>Start route</button>
         <button id="restore" class="restore" type="button" disabled>Restore</button>
       </div>
       <p id="message" class="message" role="status"></p>

@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { request } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { PhoneControl, isTailnetAddress, localTailscaleIPv4 } from '../backend/phone-control.mjs';
+import { PhoneControl, isTailnetAddress, localTailscaleIPv4, thinLine } from '../backend/phone-control.mjs';
 
 const phone = { id: 'ios:00008140-0000000000000001', name: 'Test iPhone', state: 'ready', connection: 'remote' };
 
@@ -15,8 +15,36 @@ function fakeController() {
     calls, state,
     snapshot: () => structuredClone(state),
     applyLocation: async input => { calls.push(['apply', input]); state.session = { deviceId: input.deviceId, status: 'active', label: input.label, latitude: input.latitude, longitude: input.longitude, deviceName: 'Test iPhone', connection: 'remote' }; },
-    stopLocation: async () => { calls.push(['stop']); state.session = null; },
+    stopLocation: async () => { calls.push(['stop']); state.session = null; state.route = null; },
   };
+}
+
+/** A fake controller that also plans and runs routes, enough to drive the phone's route endpoints. */
+function routeController() {
+  const base = fakeController();
+  let planned = null;
+  const coordinates = Array.from({ length: 5001 }, (_, i) => [-74 + i / 100000, 40 + i / 100000]);
+  return Object.assign(base, {
+    getRoute: () => planned && structuredClone(planned),
+    plannedRouteId: () => planned?.id ?? null,
+    planRoute: async stops => {
+      base.calls.push(['plan', stops]);
+      planned = { id: `route-${base.calls.length}`, waypoints: stops, coordinates, distanceMeters: 7000, durationSeconds: 350, speedMph: 45 };
+      return structuredClone(planned);
+    },
+    startRoute: async input => {
+      base.calls.push(['start', input]);
+      base.state.session = { deviceId: input.deviceId, status: 'active', label: 'Route', latitude: 40, longitude: -74, deviceName: 'Test iPhone', connection: 'remote' };
+      base.state.route = { id: input.routeId, deviceId: input.deviceId, status: 'running', speedMph: 45, distanceMeters: 7000, traveledMeters: 0, remainingSeconds: 350, message: 'Following' };
+    },
+    pauseRoute: async () => { base.calls.push(['pause']); base.state.route.status = 'paused'; },
+    resumeRoute: async () => { base.calls.push(['resume']); base.state.route.status = 'running'; },
+    updatePreferences: async input => {
+      base.calls.push(['prefs', input]);
+      base.state.preferences = { ...base.state.preferences, ...input };
+      if (base.state.route) base.state.route.speedMph = input.routeSpeedMph;
+    },
+  });
 }
 
 async function fixture(t, options = {}) {
@@ -143,7 +171,7 @@ test('a paired phone can see status, set and restore through the controller; cro
   f.advance(1001);
   assert.equal((await f.call('POST', '/api/restore', {})).json.session, null);
   assert.deepEqual(f.controller.calls.at(-1), ['stop']);
-  assert.equal((await f.call('POST', '/api/set', 'x'.repeat(5000))).status, 413);
+  assert.equal((await f.call('POST', '/api/set', 'x'.repeat(9000))).status, 413);
 });
 
 test('signing out all phones revokes existing sessions immediately', async t => {
@@ -203,4 +231,82 @@ test('search returns label and coordinates only', async t => {
   const f = await fixture(t, { search: async () => [{ label: 'Statue of Liberty', latitude: 40.689247, longitude: -74.044502, osm: 'x' }] });
   await f.call('POST', '/api/pair', { code: f.control.newPairingCode().pairing.code });
   assert.deepEqual((await f.call('GET', '/api/search?q=liberty')).json, [{ label: 'Statue of Liberty', latitude: 40.689247, longitude: -74.044502 }]);
+});
+
+test('thinLine keeps short lines and thins long ones, keeping both ends', () => {
+  const short = [[0, 0], [1, 1]];
+  assert.equal(thinLine(short), short);
+  const long = Array.from({ length: 10001 }, (_, i) => [i, i]);
+  const thin = thinLine(long, 100);
+  assert.equal(thin.length, 100);
+  assert.deepEqual(thin[0], [0, 0]);
+  assert.deepEqual(thin.at(-1), [10000, 10000]);
+});
+
+test('routes from the phone: plan, start, pause, resume, speed and restore go through the controller', async t => {
+  const f = await fixture(t);
+  const controller = routeController();
+  f.control.controller = controller;
+  assert.equal((await f.call('POST', '/api/route/plan', { stops: [{ latitude: 1, longitude: 2 }, { latitude: 1.01, longitude: 2 }] })).status, 401);
+  await f.call('POST', '/api/pair', { code: f.control.newPairingCode().pairing.code });
+
+  const before = (await f.call('GET', '/api/state')).json;
+  assert.equal(before.routeSpeedMph, 45, 'default speed');
+  assert.equal(before.plannedRouteId, null);
+  assert.equal((await f.call('GET', '/api/route')).json.plan, null);
+
+  assert.match((await f.call('POST', '/api/route/plan', { stops: [{ latitude: 1, longitude: 2 }] })).json.error, /between 2 and 12/);
+  assert.match((await f.call('POST', '/api/route/plan', { stops: Array.from({ length: 13 }, () => ({ latitude: 1, longitude: 2 })) })).json.error, /between 2 and 12/);
+  assert.match((await f.call('POST', '/api/route/plan', { stops: [{ latitude: 91, longitude: 2 }, { latitude: 1, longitude: 2 }] })).json.error, /latitude/);
+  assert.match((await f.call('POST', '/api/route/speed', { mph: 500 })).json.error, /1 to 120 mph/);
+  assert.deepEqual(controller.calls, [], 'invalid input never reaches the controller');
+
+  const stops = [{ label: 'Start', latitude: 40.7, longitude: -74 }, { label: 'End', latitude: 40.75, longitude: -73.98, extra: 'dropped' }];
+  const planned = await f.call('POST', '/api/route/plan', { stops });
+  assert.equal(planned.status, 200);
+  assert.deepEqual(controller.calls[0], ['plan', [{ label: 'Start', latitude: 40.7, longitude: -74 }, { label: 'End', latitude: 40.75, longitude: -73.98 }]]);
+  assert.equal(planned.json.plannedRouteId, planned.json.plan.id);
+  assert.equal(planned.json.plan.line.length, 2000, 'the road line is thinned for the phone');
+  assert.deepEqual(planned.json.plan.line[0], [40, -74], 'lines are [latitude, longitude] for Leaflet');
+  assert.equal((await f.call('GET', '/api/route')).json.plan.id, planned.json.plan.id);
+
+  assert.equal((await f.call('POST', '/api/route/start', { routeId: planned.json.plan.id })).status, 429, 'route commands share the rate limit');
+  f.advance(1001);
+  assert.match((await f.call('POST', '/api/route/start', { routeId: 'some-other-route' })).json.error, /Plan it again/);
+  f.advance(1001);
+  const started = await f.call('POST', '/api/route/start', { routeId: planned.json.plan.id });
+  assert.equal(started.status, 200);
+  assert.deepEqual(controller.calls.at(-1), ['start', { deviceId: phone.id, routeId: planned.json.plan.id }]);
+  assert.equal(started.json.route.status, 'running');
+  assert.equal(started.json.route.distanceMeters, 7000);
+
+  f.advance(1001);
+  assert.match((await f.call('POST', '/api/set', { latitude: 1, longitude: 2 })).json.error, /route is running/, 'Set is refused while a route runs');
+  f.advance(1001);
+  assert.match((await f.call('POST', '/api/route/start', { routeId: planned.json.plan.id })).json.error, /already running/);
+  f.advance(1001);
+  assert.equal((await f.call('POST', '/api/route/speed', { mph: 3 })).json.route.speedMph, 3);
+  assert.deepEqual(controller.calls.at(-1), ['prefs', { routeSpeedMph: 3 }]);
+  f.advance(1001);
+  assert.equal((await f.call('POST', '/api/route/pause', {})).json.route.status, 'paused');
+  f.advance(1001);
+  assert.match((await f.call('POST', '/api/route/pause', {})).json.error, /No route is moving/);
+  f.advance(1001);
+  assert.equal((await f.call('POST', '/api/route/resume', {})).json.route.status, 'running');
+  f.advance(1001);
+  const restored = await f.call('POST', '/api/restore', {});
+  assert.equal(restored.json.session, null);
+  assert.equal(restored.json.route, null);
+});
+
+test('starting a route with no phone connected gives a clear error', async t => {
+  const f = await fixture(t);
+  const controller = routeController();
+  controller.state.devices = [];
+  f.control.controller = controller;
+  await f.call('POST', '/api/pair', { code: f.control.newPairingCode().pairing.code });
+  const plan = (await f.call('POST', '/api/route/plan', { stops: [{ latitude: 1, longitude: 2 }, { latitude: 1.01, longitude: 2 }] })).json.plan;
+  f.advance(1001);
+  assert.match((await f.call('POST', '/api/route/start', { routeId: plan.id })).json.error, /No phone is connected/);
+  assert.equal(controller.calls.some(call => call[0] === 'start'), false);
 });

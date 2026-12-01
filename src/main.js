@@ -307,6 +307,17 @@ function notify(message, error = false) {
   toastTimer = setTimeout(() => { $('#toast').hidden = true; }, error ? 12000 : 4500);
 }
 
+// A route started from the phone page was planned there: fetch it so this window can draw it.
+let fetchingRoutePlan = false, triedRoutePlanId = null;
+async function syncRoutePlan() {
+  if (!api.getRoute || fetchingRoutePlan || !state.route || routePlan?.id === state.route.id || triedRoutePlanId === state.route.id) return;
+  fetchingRoutePlan = true; triedRoutePlanId = state.route.id;
+  try {
+    const planned = await api.getRoute();
+    if (planned && planned.id === state.route?.id) { routePlan = planned; routeStops = planned.waypoints; drawRoute(); renderRoute(); paintIcons(); }
+  } catch { /* the route keeps running; the line is drawn on the next update */ }
+  finally { fetchingRoutePlan = false; }
+}
 function acceptState(next) {
   if (!next?.devices) return;
   state = { ...state, ...next };
@@ -315,6 +326,7 @@ function acceptState(next) {
   setupHost = state.preferences.hostPlatform || setupHost || detectedHost;
   setupPlatform = state.preferences.phonePlatform || state.devices.find((device) => device.id === selectedDeviceId)?.platform || setupPlatform;
   render();
+  syncRoutePlan();
   if (!selectedPlace && state.session && Number.isFinite(state.session.latitude) && Number.isFinite(state.session.longitude)) selectPlace(state.session);
   if (state.warning && state.warning !== lastWarning) { lastWarning = state.warning; notify(state.warning, true); }
   // `false` only once saved settings have loaded; `undefined` means VeilX is still starting.

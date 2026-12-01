@@ -522,6 +522,8 @@ export class Controller extends EventEmitter {
   }
   async resume() { this.suspended = false; return this.scanDevices(); }
   getRoute() { return this.plannedRoute ? structuredClone(this.plannedRoute) : null; }
+  /** Cheap check for clients that poll: has a different route been planned? */
+  plannedRouteId() { return this.plannedRoute?.id ?? null; }
   async planRoute(waypoints) {
     if (this.state.busy || (this.state.route && this.state.session)) throw new Error('Finish the current operation and restore real location before changing the route.');
     this.router.configure?.(this.state.preferences.routingUrl);

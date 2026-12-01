@@ -9,6 +9,12 @@
 - Detect Linux Wi-Fi interfaces.
 - Server: stopping no longer waits for a running admin command (such as Prepare) before it
   restores the phone. Checked by the automated tests only.
+- Phone page: **Follow a route**. Switch to **Route**, add up to 12 stops, plan the road route,
+  choose a speed (1–120 mph, or Walk, Run, Bike and Drive presets), then Start, Pause, Resume or
+  Restore. It uses the computer's route engine and routing service, the same as the desktop
+  app, and shows progress and time left. A route started on either side shows on the other.
+- `scripts/check-phone-route.mjs` drives the phone page's route mode in a browser with a fake
+  phone and router.
 
 ## 0.3.0 (pre-release)
 
