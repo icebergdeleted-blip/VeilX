@@ -8,16 +8,20 @@ import { isIP } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { place } from './validation.mjs';
+import { place, speedMph, DEFAULT_SPEED_MPH } from './validation.mjs';
 
 export const PHONE_CONTROL_PORT = 7420;
 const CODE_TTL_MS = 5 * 60_000;
 const CODE_ATTEMPTS = 5;
 const SESSION_MAX_AGE_S = 30 * 24 * 3600;
 const MAX_SESSIONS = 10;
-const MAX_BODY = 4096;
+const MAX_BODY = 8192; // 12 route stops with long labels fit
 const COMMAND_GAP_MS = 1000;
 const COOKIE = 'ghost_phone';
+const MAX_ROUTE_STOPS = 12;
+const MAX_LINE_POINTS = 2000;
+// Every POST that changes something shares one rate limit (one command per second).
+const COMMANDS = new Set(['/api/set', '/api/restore', '/api/route/plan', '/api/route/start', '/api/route/pause', '/api/route/resume', '/api/route/speed']);
 const here = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
 
@@ -37,6 +41,19 @@ export function localTailscaleIPv4(interfaces = networkInterfaces) {
     for (const item of list || []) if (item.family === 'IPv4' && !item.internal && isTailnetAddress(item.address)) return item.address;
   }
   return null;
+}
+
+/** Thins a long road line for drawing on the phone. Keeps the first and last points. */
+export function thinLine(coordinates, max = MAX_LINE_POINTS) {
+  if (coordinates.length <= max) return coordinates;
+  const step = (coordinates.length - 1) / (max - 1);
+  return Array.from({ length: max }, (_, i) => coordinates[Math.round(i * step)]);
+}
+
+function routeStops(input) {
+  const stops = input?.stops;
+  if (!Array.isArray(stops) || stops.length < 2 || stops.length > MAX_ROUTE_STOPS) throw new Error(`Add between 2 and ${MAX_ROUTE_STOPS} route stops.`);
+  return stops.map(stop => place(stop));
 }
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
@@ -198,14 +215,13 @@ export class PhoneControl extends EventEmitter {
       if (!this.authorized(req)) { this.json(res, 401, { error: 'Pair this phone first.' }); return; }
       if (req.method === 'GET' && url.pathname === '/api/state') { this.json(res, 200, this.publicState()); return; }
       if (req.method === 'GET' && url.pathname === '/api/search') { this.json(res, 200, await this.searchPlaces(url.searchParams.get('q'))); return; }
-      if (req.method === 'POST' && (url.pathname === '/api/set' || url.pathname === '/api/restore')) {
-        const input = await this.body(req);
-        const point = url.pathname === '/api/set' ? place(input) : null; // validate before using a command slot
+      if (req.method === 'GET' && url.pathname === '/api/route') { this.json(res, 200, { plan: this.publicRoute() }); return; }
+      if (req.method === 'POST' && COMMANDS.has(url.pathname)) {
+        const run = this.command(url.pathname, await this.body(req)); // validate before using a command slot
         if (this.now() - this.lastCommandAt < COMMAND_GAP_MS) { this.json(res, 429, { error: 'Wait a moment before sending another command.' }); return; }
         this.lastCommandAt = this.now();
-        if (point) await this.set(point);
-        else await this.controller.stopLocation();
-        this.json(res, 200, this.publicState()); return;
+        const extra = await run();
+        this.json(res, 200, { ...this.publicState(), ...extra }); return;
       }
       this.json(res, 404, { error: 'Not found.' });
     } catch (error) {
@@ -261,18 +277,70 @@ export class PhoneControl extends EventEmitter {
         status: session.status, label: session.label, latitude: session.latitude, longitude: session.longitude,
         message: session.message, deviceName: session.deviceName, connection: session.connection, lastRefreshAt: session.lastRefreshAt,
       } : null,
-      route: state.route ? { status: state.route.status, message: state.route.message } : null,
+      route: state.route ? {
+        id: state.route.id, status: state.route.status, message: state.route.message, restored: Boolean(state.route.restored), speedMph: state.route.speedMph,
+        distanceMeters: state.route.distanceMeters, traveledMeters: state.route.traveledMeters, remainingSeconds: state.route.remainingSeconds,
+      } : null,
+      routeSpeedMph: state.route?.speedMph ?? state.preferences?.routeSpeedMph ?? DEFAULT_SPEED_MPH,
+      plannedRouteId: this.controller.plannedRouteId?.() ?? null,
       devices: state.devices.filter(device => device.state === 'ready').map(device => ({ id: device.id, name: device.name, connection: device.connection })),
       savedPlaces: (state.savedPlaces || []).slice(0, 50).map(item => ({ label: item.label, latitude: item.latitude, longitude: item.longitude })),
     };
+  }
+
+  /** Checks a command's input and returns the function that runs it. Throws before anything is sent. */
+  command(pathname, input) {
+    switch (pathname) {
+      case '/api/set': { const point = place(input); return () => this.set(point); }
+      case '/api/restore': return () => this.controller.stopLocation();
+      case '/api/route/plan': {
+        const stops = routeStops(input);
+        return async () => { await this.controller.planRoute(stops); return { plan: this.publicRoute() }; };
+      }
+      case '/api/route/start': {
+        if (typeof input.routeId !== 'string' || input.routeId.length > 100) throw new Error('Plan the route before starting.');
+        return () => this.startRoute(input.routeId);
+      }
+      case '/api/route/pause': return () => this.pauseRoute();
+      case '/api/route/resume': return () => this.controller.resumeRoute();
+      case '/api/route/speed': { const mph = speedMph(input.mph); return () => this.controller.updatePreferences({ routeSpeedMph: mph }); }
+      default: throw Object.assign(new Error('Not found.'), { status: 404 });
+    }
+  }
+
+  /** The planned road route, with the line thinned for the phone's map. */
+  publicRoute() {
+    const route = this.controller.getRoute?.();
+    if (!route) return null;
+    return {
+      id: route.id, distanceMeters: route.distanceMeters, speedMph: route.speedMph,
+      waypoints: route.waypoints.map(({ label, latitude, longitude }) => ({ label, latitude, longitude })),
+      line: thinLine(route.coordinates).map(([longitude, latitude]) => [latitude, longitude]),
+    };
+  }
+
+  readyDevice(state) {
+    const deviceId = state.session?.deviceId || state.devices.find(device => device.state === 'ready')?.id;
+    if (!deviceId) throw new Error('No phone is connected to VeilX on the computer.');
+    return deviceId;
+  }
+
+  async startRoute(routeId) {
+    const state = this.controller.snapshot();
+    if (state.route && state.session) throw new Error('A route is already running. Restore real location before starting another.');
+    if (this.controller.plannedRouteId() !== routeId) throw new Error('The route was changed on the computer. Plan it again.');
+    await this.controller.startRoute({ deviceId: this.readyDevice(state), routeId });
+  }
+
+  async pauseRoute() {
+    if (this.controller.snapshot().route?.status !== 'running') throw new Error('No route is moving right now.');
+    await this.controller.pauseRoute();
   }
 
   async set(input) {
     const point = place(input);
     const state = this.controller.snapshot();
     if (state.route && state.session) throw new Error('A route is running. Restore real location on the computer or phone first.');
-    const deviceId = state.session?.deviceId || state.devices.find(device => device.state === 'ready')?.id;
-    if (!deviceId) throw new Error('No phone is connected to VeilX on the computer.');
-    await this.controller.applyLocation({ ...point, deviceId });
+    await this.controller.applyLocation({ ...point, deviceId: this.readyDevice(state) });
   }
 }
